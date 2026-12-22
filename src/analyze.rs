@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::sample::{Proc, Snapshot, Temp, TempKind};
 
@@ -168,11 +168,10 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
         if p.state == 'T' {
             e.stopped += 1;
         }
-        if let Some(h) = prev.and_then(|q| hottest_thread(q, p, clk_tck as f64 * dt)) {
-            if e.hot_thread.as_ref().is_none_or(|old| old.cpu < h.cpu) {
+        if let Some(h) = prev.and_then(|q| hottest_thread(q, p, clk_tck as f64 * dt))
+            && e.hot_thread.as_ref().is_none_or(|old| old.cpu < h.cpu) {
                 e.hot_thread = Some(h);
             }
-        }
         if p.state == 'D' {
             e.disk_wait += 1;
         }
@@ -246,7 +245,7 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
 
 // ───────────────────────────── diagnosis ─────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
@@ -254,7 +253,7 @@ pub enum Severity {
     Bad,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resource {
     Cpu,

@@ -445,17 +445,15 @@ pub fn pretty_unit(unit: &str) -> String {
     if let Some(at) = u.find('@') {
         u.truncate(at);
     }
-    if let Some((head, tail)) = u.rsplit_once('-') {
-        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+    if let Some((head, tail)) = u.rsplit_once('-')
+        && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
             u = head.to_string();
         }
-    }
     for de in ["gnome-", "kde-"] {
-        if let Some(s) = u.strip_prefix(de) {
-            if !s.is_empty() {
+        if let Some(s) = u.strip_prefix(de)
+            && !s.is_empty() {
                 u = s.to_string();
             }
-        }
     }
     // Reverse-DNS ids: "com.brave.Browser" -> "brave", "org.mozilla.firefox" -> "firefox".
     if u.matches('.').count() >= 2 {

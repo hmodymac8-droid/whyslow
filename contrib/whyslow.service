@@ -1,0 +1,15 @@
+[Unit]
+Description=Record what slows this computer down (whyslow)
+Documentation=https://github.com/hmodymac8-droid/whyslow
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/whyslow --record
+Restart=on-failure
+RestartSec=10
+Nice=5
+MemoryMax=64M
+
+[Install]
+WantedBy=graphical-session.target

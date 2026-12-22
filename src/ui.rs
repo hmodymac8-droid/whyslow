@@ -11,7 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Sparkline, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::analyze::{bytes, diagnose, metrics, verdict, Finding, Metrics, Pressure, Resource, Severity};
+use crate::act::{Action, Plan};
+use crate::analyze::{AppM, bytes, diagnose, metrics, verdict, Finding, Metrics, Pressure, Resource, Severity};
 use crate::sample::{Sampler, Snapshot, TempKind};
 
 const HISTORY: usize = 240;
@@ -61,6 +62,10 @@ struct App {
     paused: bool,
     sort: Sort,
     table: TableState,
+    /// Selected program by name: rows move every second, the selection must not.
+    selected: Option<String>,
+    confirm: Option<Plan>,
+    message: Option<(String, Instant)>,
     help: bool,
     is_root: bool,
 }
@@ -83,6 +88,9 @@ impl App {
             paused: false,
             sort: Sort::Impact,
             table: TableState::default(),
+            selected: None,
+            confirm: None,
+            message: None,
             help: false,
             // SAFETY: geteuid has no preconditions.
             is_root: unsafe { libc::geteuid() } == 0,
@@ -110,9 +118,48 @@ impl App {
     /// Mean of the last few samples: enough to ignore a one-second blip,
     /// short enough to react within a few seconds.
     fn smoothed(&self) -> Pressure {
-        let n = self.hist.len().min(3).max(1);
+        let n = self.hist.len().clamp(1, 3);
         let s = self.hist.iter().rev().take(n).fold([0.0; 3], |acc, v| [acc[0] + v[0], acc[1] + v[1], acc[2] + v[2]]);
         Pressure { cpu: s[0] / n as f64, mem: s[1] / n as f64, io: s[2] / n as f64 }
+    }
+
+    fn sorted(&self) -> Vec<&AppM> {
+        let mut apps: Vec<&AppM> = self.m.apps.iter().collect();
+        let io = |a: &AppM| a.read_bps + a.write_bps + a.disk_wait as f64 * 1e9;
+        match self.effective_sort() {
+            Sort::Memory => apps.sort_by_key(|a| std::cmp::Reverse(a.rss)),
+            Sort::Disk => apps.sort_by(|a, b| io(b).total_cmp(&io(a))),
+            _ => apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss))),
+        }
+        apps
+    }
+
+    fn move_selection(&mut self, step: isize) {
+        let apps = self.sorted();
+        if apps.is_empty() {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|s| apps.iter().position(|a| a.name == *s));
+        let to = at.map_or(0, |i| i.saturating_add_signed(step).min(apps.len() - 1));
+        self.selected = Some(apps[to].name.clone());
+    }
+
+    fn ask(&mut self, action: Action) {
+        let app = self.selected.as_ref().and_then(|s| self.m.apps.iter().find(|a| a.name == *s));
+        let Some(app) = app else {
+            self.say("Select a program with ↑ ↓ first".into());
+            return;
+        };
+        let action = if action == Action::Freeze && app.stopped > 0 { Action::Continue } else { action };
+        let procs = &self.prev.procs;
+        match Plan::new(action, app, |p| procs.get(&p).map(|x| x.comm.clone()), |p| procs.get(&p).map(|x| x.ppid)) {
+            Ok(plan) => self.confirm = Some(plan),
+            Err(why) => self.say(why),
+        }
+    }
+
+    fn say(&mut self, text: String) {
+        self.message = Some((text, Instant::now()));
     }
 
     fn effective_sort(&self) -> Sort {
@@ -147,15 +194,29 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                         app.help = false;
                         continue;
                     }
+                    let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if let Some(plan) = app.confirm.take() {
+                        if ctrl_c {
+                            return Ok(());
+                        }
+                        match k.code {
+                            KeyCode::Char('y' | 'Y') => app.say(plan.run()),
+                            _ => app.say("Cancelled".into()),
+                        }
+                        continue;
+                    }
                     match k.code {
+                        _ if ctrl_c => return Ok(()),
                         KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                         KeyCode::Char('p') | KeyCode::Char(' ') => app.paused = !app.paused,
                         KeyCode::Char('s') | KeyCode::Tab => app.sort = app.sort.next(),
                         KeyCode::Char('+') | KeyCode::Char('=') => app.interval = (app.interval + Duration::from_millis(500)).min(Duration::from_secs(10)),
                         KeyCode::Char('-') => app.interval = app.interval.saturating_sub(Duration::from_millis(500)).max(Duration::from_millis(500)),
-                        KeyCode::Down | KeyCode::Char('j') => app.table.select_next(),
-                        KeyCode::Up | KeyCode::Char('k') => app.table.select_previous(),
+                        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+                        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+                        KeyCode::Char('r') => app.ask(Action::LowerPriority),
+                        KeyCode::Char('z') => app.ask(Action::Freeze),
+                        KeyCode::Char('x') => app.ask(Action::Close),
                         KeyCode::Char('?') | KeyCode::Char('h') => app.help = true,
                         _ => {}
                     }
@@ -225,6 +286,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
     if app.help {
         draw_help(f, area);
+    }
+    if let Some(plan) = &app.confirm {
+        draw_confirm(f, area, plan);
     }
 }
 
@@ -323,16 +387,11 @@ fn draw_findings(f: &mut Frame, app: &App, area: Rect) {
 fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     let sort = app.effective_sort();
     let m = &app.m;
-    let mut apps: Vec<&crate::analyze::AppM> = m.apps.iter().collect();
-    match sort {
-        Sort::Memory => apps.sort_by(|a, b| b.rss.cmp(&a.rss)),
-        Sort::Disk => apps.sort_by(|a, b| (b.read_bps + b.write_bps + b.disk_wait as f64 * 1e9).total_cmp(&(a.read_bps + a.write_bps + a.disk_wait as f64 * 1e9))),
-        _ => apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss))),
-    }
+    let apps = app.sorted();
+    let at = app.selected.as_ref().and_then(|s| apps.iter().position(|a| a.name == *s));
     let ncpu = m.ncpu as f64;
     let rows: Vec<Row> = apps
         .iter()
-        .take(200)
         .map(|a| {
             let cpu_c = level_color(a.cpu / ncpu, 15.0, 40.0);
             let mem_frac = a.rss as f64 * 100.0 / m.mem_total.max(1) as f64;
@@ -347,7 +406,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let (wv, wl) = [(a.stall_cpu, "cpu"), (a.stall_mem, "mem"), (a.stall_io, "disk")].into_iter().max_by(|x, y| x.0.total_cmp(&y.0)).unwrap_or((0.0, ""));
             let wait = if wv >= 1.0 { Span::styled(format!("{wl} {wv:.0}%"), Style::new().fg(level_color(wv, 10.0, 30.0))) } else { Span::styled("·", Style::new().fg(DIM)) };
-            let top = a.top.join(", ");
+            let top = if a.stopped > 0 { "frozen (z to continue)".to_string() } else { a.top.join(", ") };
             Row::new(vec![
                 Cell::from(a.name.clone()),
                 Cell::from(Span::styled(format!("{}", a.procs), Style::new().fg(DIM))),
@@ -386,22 +445,38 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     .block(panel(&title))
     .row_highlight_style(Style::new().bg(Color::Rgb(45, 50, 70)).bold())
     .column_spacing(1);
+    app.table.select(at);
     f.render_stateful_widget(table, area, &mut app.table);
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(DIM));
     let txt = |t: &str| Span::styled(format!(" {t}  "), Style::new().fg(DIM));
-    let mut spans = vec![key("q"), txt("quit"), key("p"), txt("pause"), key("s"), txt("sort"), key("±"), txt("speed"), key("↑↓"), txt("scroll"), key("?"), txt("help")];
+    if let Some((text, _)) = app.message.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(5)) {
+        f.render_widget(Paragraph::new(Span::styled(format!(" {text}"), Style::new().fg(ACCENT).bold())), area);
+        return;
+    }
+    let mut spans = vec![key("q"), txt("quit"), key("p"), txt("pause"), key("s"), txt("sort"), key("±"), txt("speed"), key("↑↓"), txt("select"), key("r"), txt("low priority"), key("z"), txt("freeze"), key("x"), txt("close"), key("?"), txt("help")];
     if !app.is_root && !app.m.io_visible {
         spans.push(Span::styled("run with sudo to see per-program disk usage", Style::new().fg(YELLOW)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn draw_confirm(f: &mut Frame, area: Rect, plan: &Plan) {
+    let w = 64.min(area.width.saturating_sub(4));
+    let mut lines: Vec<Line> = crate::report::wrap(&plan.question(), w.saturating_sub(4).max(1) as usize).into_iter().map(Line::raw).collect();
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled("y", Style::new().fg(RED).bold()), Span::raw(" yes    "), Span::styled("any other key", Style::new().fg(ACCENT).bold()), Span::raw(" no")]));
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(panel("Are you sure?").border_style(Style::new().fg(YELLOW))), r);
+}
+
 fn draw_help(f: &mut Frame, area: Rect) {
     let w = 72.min(area.width.saturating_sub(4));
-    let h = 20.min(area.height.saturating_sub(2));
+    let h = 22.min(area.height.saturating_sub(2));
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
     let dim = Style::new().fg(DIM);
     let lines = vec![
@@ -418,7 +493,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from(Span::styled("CPU % is per core: 400% means four full cores.", dim)),
         Line::from(Span::styled("Disk 'blocked' means a process is stuck waiting on storage.", dim)),
         Line::raw(""),
-        Line::raw("q quit · p pause · s sort · +/- speed · ↑↓ scroll"),
+        Line::raw("↑↓ select a program, then r low priority · z freeze · x close"),
+        Line::raw("q quit · p pause · s sort · +/- speed"),
         Line::raw(""),
         Line::from(Span::styled("press any key to close", dim)),
     ];

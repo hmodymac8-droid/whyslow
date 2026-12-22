@@ -1,0 +1,19 @@
+[package]
+name = "whyslow"
+version = "0.1.0"
+edition = "2024"
+description = "Explains in plain words why your Linux machine is slow right now"
+license = "MIT"
+
+[dependencies]
+libc = "0.2.192"
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

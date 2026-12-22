@@ -1,6 +1,7 @@
 //! whyslow — explains in plain words why your Linux machine is slow right now.
 
 mod analyze;
+mod gpu;
 mod report;
 mod sample;
 mod ui;
@@ -80,6 +81,10 @@ fn main() -> ExitCode {
 
 fn one_shot(window: Duration, json: bool) -> std::io::Result<ExitCode> {
     let mut s = sample::Sampler::new();
+    // The first short look finds busy processes, so their threads are measured
+    // from the start of the real window.
+    s.snapshot();
+    std::thread::sleep(Duration::from_millis(250));
     let a = s.snapshot();
     std::thread::sleep(window);
     let b = s.snapshot();

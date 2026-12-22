@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::sample::{Snapshot, Temp, TempKind};
+use crate::sample::{Proc, Snapshot, Temp, TempKind};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DiskM {
@@ -16,6 +16,13 @@ pub struct DiskM {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct HotThread {
+    pub process: String,
+    pub thread: String,
+    pub cpu: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct AppM {
     pub name: String,
     pub procs: usize,
@@ -23,6 +30,10 @@ pub struct AppM {
     pub cpu: f64,
     /// Busiest single process in this app, percent of one core.
     pub max_proc_cpu: f64,
+    /// Busiest single thread, percent of one core. `None` when it wasn't measured.
+    pub hot_thread: Option<HotThread>,
+    /// Processes frozen with SIGSTOP.
+    pub stopped: usize,
     pub rss: u64,
     pub read_bps: f64,
     pub write_bps: f64,
@@ -36,6 +47,9 @@ pub struct AppM {
     pub top: Vec<String>,
     /// Busiest pids, for copy-pasteable advice.
     pub top_pids: Vec<i32>,
+    /// Every process as (pid, start time), so actions can't hit a reused pid.
+    #[serde(skip)]
+    pub members: Vec<(i32, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -58,6 +72,7 @@ pub struct Metrics {
     pub mem_avail: u64,
     pub swap_total: u64,
     pub swap_used: u64,
+    pub page_size: u64,
     pub swap_in_ps: f64,
     pub swap_out_ps: f64,
     pub majflt_ps: f64,
@@ -74,6 +89,21 @@ pub struct Metrics {
 
 fn pct(delta: u64, total: u64) -> f64 {
     if total == 0 { 0.0 } else { delta as f64 * 100.0 / total as f64 }
+}
+
+/// Needs thread readings on both sides, i.e. a process that was busy in both samples.
+pub fn hottest_thread(a: &Proc, b: &Proc, ticks_per_core: f64) -> Option<HotThread> {
+    b.threads
+        .iter()
+        .filter_map(|t| {
+            let before = a.threads.iter().find(|x| x.tid == t.tid)?;
+            Some(HotThread {
+                process: b.comm.clone(),
+                thread: t.name.clone(),
+                cpu: t.ticks.saturating_sub(before.ticks) as f64 * 100.0 / ticks_per_core,
+            })
+        })
+        .max_by(|x, y| x.cpu.total_cmp(&y.cpu))
 }
 
 pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metrics {
@@ -115,7 +145,7 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
     let mut proc_cpu: HashMap<&str, Vec<(f64, &str, i32)>> = HashMap::new();
     let mut io_visible = false;
     for p in b.procs.values() {
-        let prev = a.procs.get(&p.pid);
+        let prev = a.procs.get(&p.pid).filter(|q| q.starttime == p.starttime);
         let cpu = prev.map_or(0.0, |q| d(q.ticks, p.ticks) as f64 / clk_tck as f64 / dt * 100.0);
         let rate = |x: Option<u64>, y: Option<u64>| match (x, y) {
             (Some(x), Some(y)) => Some(d(x, y) as f64 / dt),
@@ -133,6 +163,15 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
             e.write_bps += w;
             e.io_known = true;
             io_visible = true;
+        }
+        e.members.push((p.pid, p.starttime));
+        if p.state == 'T' {
+            e.stopped += 1;
+        }
+        if let Some(h) = prev.and_then(|q| hottest_thread(q, p, clk_tck as f64 * dt)) {
+            if e.hot_thread.as_ref().is_none_or(|old| old.cpu < h.cpu) {
+                e.hot_thread = Some(h);
+            }
         }
         if p.state == 'D' {
             e.disk_wait += 1;
@@ -189,6 +228,7 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
         mem_avail: b.mem_avail,
         swap_total: b.swap_total,
         swap_used: b.swap_total.saturating_sub(b.swap_free),
+        page_size,
         swap_in_ps: d(a.pswpin, b.pswpin) as f64 / dt,
         swap_out_ps: d(a.pswpout, b.pswpout) as f64 / dt,
         majflt_ps: d(a.pgmajfault, b.pgmajfault) as f64 / dt,
@@ -229,6 +269,8 @@ pub enum Resource {
 pub struct Finding {
     pub severity: Severity,
     pub resource: Resource,
+    /// The app most responsible, when there is one.
+    pub culprit: Option<String>,
     pub title: String,
     pub detail: String,
     pub advice: String,
@@ -301,37 +343,41 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
         out.push(Finding {
             severity: sev,
             resource: Resource::Cpu,
+            culprit: top.first().map(|a| a.name.clone()),
             title,
             detail: format!(
                 "Programs are waiting for a free CPU {:.0}% of the time; all {} cores are {:.0}% busy. Biggest users: {}.",
                 p.cpu, m.ncpu, m.cpu_util, if users.is_empty() { "short-lived processes".into() } else { users }
             ),
             advice: match top.first() {
-                Some(a) if !a.top_pids.is_empty() => {
-                    let pids: Vec<String> = a.top_pids.iter().map(|p| p.to_string()).collect();
-                    format!("Close or pause {}, or lower its priority: renice -n 10 -p {}", a.name, pids.join(" "))
-                }
-                Some(a) => format!("Close or pause {}, or lower its priority with renice.", a.name),
+                Some(a) => format!("Close or pause {0}, or lower its priority: select it in the whyslow dashboard and press r.", a.name),
                 None => "Many short-lived processes: look for a build, script loop or package update running in the background.".into(),
             },
             score: p.cpu.max(m.cpu_util - 40.0),
         });
     }
 
-    // ── Single-thread bottleneck: one core pegged, the rest idle ──
-    if cpu_sev.is_none() && m.ncpu >= 4 && m.cpu_util < 50.0 {
-        if let Some(a) = m.apps.iter().filter(|a| a.max_proc_cpu >= 92.0 && a.max_proc_cpu < 130.0).max_by(|a, b| a.max_proc_cpu.total_cmp(&b.max_proc_cpu)) {
-            let who = a.top.first().map(|s| s.rsplit_once(' ').map_or(s.as_str(), |x| x.0).to_string()).unwrap_or(a.name.clone());
+    // ── Single-thread bottleneck: one thread pegged, the rest of the machine idle ──
+    if cpu_sev.is_none() && m.ncpu >= 2 && m.cpu_util < 60.0 {
+        let hottest = m
+            .apps
+            .iter()
+            .filter_map(|a| a.hot_thread.as_ref().map(|h| (a, h)))
+            .filter(|(_, h)| h.cpu >= 90.0)
+            .max_by(|a, b| a.1.cpu.total_cmp(&b.1.cpu));
+        if let Some((a, h)) = hottest {
+            let who = &a.name;
+            let thread = if h.thread == *who { String::new() } else { format!(" (\"{}\")", h.thread) };
             out.push(Finding {
                 severity: Severity::Mild,
                 resource: Resource::Cpu,
+                culprit: Some(who.clone()),
                 title: format!("{who} is maxing out one CPU core"),
                 detail: format!(
-                    "{who} is using 100% of a single core while the machine as a whole is only {:.0}% busy. It can't use the other {} cores.",
-                    m.cpu_util,
-                    m.ncpu - 1
+                    "One thread of {who}{thread} is using a whole core, and a thread can't be split across cores. The machine as a whole is only {:.0}% busy.",
+                    m.cpu_util
                 ),
-                advice: format!("If {who} shouldn't be busy, restart or stop it. If it's a game or emulator, it is limited by single-core speed: more cores won't help."),
+                advice: format!("This slows {who} itself, not everything else. If it shouldn't be busy, restart it. If it's a game or emulator, it is limited by single-core speed."),
                 score: 20.0,
             });
         }
@@ -340,34 +386,49 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
     // ── Memory ──
     let avail_pct = if m.mem_total > 0 { m.mem_avail as f64 * 100.0 / m.mem_total as f64 } else { 100.0 };
     let swapping = m.swap_in_ps + m.swap_out_ps;
+    // Stalls while plenty of RAM is free come from a limit on one app or
+    // container (systemd MemoryMax, podman --memory), not from the machine being full.
+    let capped = p.mem >= 5.0 && avail_pct >= 25.0;
     let mem_sev = grade(p.mem, 5.0, 20.0)
         .max(grade(swapping, 500.0, 5000.0).filter(|_| avail_pct < 25.0))
         .max(grade(100.0 - avail_pct, 92.0, 97.0));
     if let Some(sev) = mem_sev {
-        let mut by_rss: Vec<&AppM> = m.apps.iter().collect();
-        by_rss.sort_by(|a, b| b.rss.cmp(&a.rss));
-        let top = list(by_rss.iter().take(3), |a| format!("{} ({})", a.name, bytes(a.rss as f64)));
         let swap_note = if swapping >= 50.0 {
-            format!(" The kernel is moving {}/s to and from swap.", bytes(swapping * 4096.0))
+            format!(" The kernel is moving {}/s to and from swap.", bytes(swapping * m.page_size as f64))
         } else {
             String::new()
         };
-        out.push(Finding {
-            severity: sev,
-            resource: Resource::Memory,
-            title: if p.mem >= 5.0 { "Running out of RAM: programs are stalling".into() } else { "RAM is almost full".into() },
-            detail: format!(
-                "Only {} of {} is free ({avail_pct:.0}%). Tasks waited on memory {:.0}% of the time.{swap_note} Largest: {top}.",
-                bytes(m.mem_avail as f64),
-                bytes(m.mem_total as f64),
-                p.mem
-            ),
-            advice: format!(
-                "Close {} or other large apps (browser tabs count). If this happens often, more RAM or a bigger zram/swap will help.",
-                by_rss.first().map_or("something", |a| a.name.as_str())
-            ),
-            score: p.mem * 2.0 + (100.0 - avail_pct).max(0.0) / 4.0,
-        });
+        let free = format!("{} of {} is available ({avail_pct:.0}%)", bytes(m.mem_avail as f64), bytes(m.mem_total as f64));
+        let score = p.mem * 2.0 + (100.0 - avail_pct).max(0.0) / 4.0;
+        if capped {
+            let who = m.apps.iter().filter(|a| a.stall_mem >= 5.0).max_by(|a, b| a.stall_mem.total_cmp(&b.stall_mem));
+            let name = who.map_or("A program", |a| a.name.as_str());
+            out.push(Finding {
+                severity: Severity::Mild, // the rest of the machine is fine
+                resource: Resource::Memory,
+                culprit: who.map(|a| a.name.clone()),
+                title: format!("{name} is hitting its own memory limit"),
+                detail: format!("{name} is stalling on memory although {free}. It is probably running under a limit, such as a container or a systemd MemoryMax.{swap_note}"),
+                advice: format!("Raise the memory limit for {}, or give it less work.", who.map_or("it", |a| a.name.as_str())),
+                score,
+            });
+        } else {
+            let mut by_rss: Vec<&AppM> = m.apps.iter().collect();
+            by_rss.sort_by_key(|a| std::cmp::Reverse(a.rss));
+            let top = list(by_rss.iter().take(3), |a| format!("{} ({})", a.name, bytes(a.rss as f64)));
+            out.push(Finding {
+                severity: sev,
+                resource: Resource::Memory,
+                culprit: by_rss.first().map(|a| a.name.clone()),
+                title: if p.mem >= 5.0 { "Running out of RAM: programs are stalling".into() } else { "RAM is almost full".into() },
+                detail: format!("Only {free}. Programs waited on memory {:.0}% of the time.{swap_note} Largest: {top}.", p.mem),
+                advice: format!(
+                    "Close {} or other large apps (browser tabs count). If this happens often, more RAM or a bigger zram/swap will help.",
+                    by_rss.first().map_or("something", |a| a.name.as_str())
+                ),
+                score,
+            });
+        }
     }
 
     // ── Disk I/O ──
@@ -402,7 +463,7 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
         } else {
             "Look for updates, file indexers, backups or a game install running in the background.".into()
         };
-        out.push(Finding { severity: sev, resource: Resource::Disk, title: "Waiting on the disk".into(), detail, advice, score: p.io.max(disk.map_or(0.0, |d| d.util) - 50.0) });
+        out.push(Finding { severity: sev, resource: Resource::Disk, culprit: by_io.first().map(|a| a.name.clone()), title: "Waiting on the disk".into(), detail, advice, score: p.io.max(disk.map_or(0.0, |d| d.util) - 50.0) });
     }
 
     // ── Thermal ──
@@ -428,6 +489,7 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
             out.push(Finding {
                 severity: sev,
                 resource: Resource::Thermal,
+                culprit: None,
                 title: if throttling { "The CPU is overheating and slowing itself down".into() } else { "The CPU is running hot".into() },
                 detail: format!("CPU is at {:.0}°C (limit about {limit:.0}°C).{clock}", cpu_t.celsius),
                 advice: "Check fans and dust, make sure vents are not blocked, and check the power profile (powerprofilesctl).".into(),
@@ -441,6 +503,7 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
             out.push(Finding {
                 severity: Severity::Mild,
                 resource: Resource::Thermal,
+                culprit: None,
                 title: format!("{} is running hot", t.label),
                 detail: format!("{} is at {:.0}°C, near its {limit:.0}°C limit, and may slow itself down.", t.label, t.celsius),
                 advice: "Improve airflow over it, or give it a break.".into(),
@@ -454,6 +517,7 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
         out.push(Finding {
             severity: Severity::Info,
             resource: Resource::Gpu,
+            culprit: None,
             title: "The GPU is the bottleneck".into(),
             detail: format!("The graphics card is {g:.0}% busy. If a game feels slow, the GPU is the limit, not the CPU."),
             advice: "Lower resolution, shadows or other graphics settings, or turn on upscaling (FSR).".into(),
@@ -466,6 +530,7 @@ pub fn diagnose(m: &Metrics, p: Pressure) -> Vec<Finding> {
         out.push(Finding {
             severity: if m.steal >= 20.0 { Severity::Bad } else { Severity::Mild },
             resource: Resource::Other,
+            culprit: None,
             title: "The host is taking CPU from this VM".into(),
             detail: format!("{:.0}% of CPU time is being stolen by the hypervisor for other guests.", m.steal),
             advice: "Nothing inside this machine can fix this. Give the VM more vCPUs or move it to a less busy host.".into(),
@@ -526,10 +591,36 @@ mod tests {
     fn single_thread_detected() {
         let mut m = base();
         m.cpu_util = 12.0;
-        m.apps = vec![AppM { name: "game".into(), procs: 1, cpu: 100.0, max_proc_cpu: 99.0, top: vec!["game.exe 99%".into()], ..Default::default() }];
+        m.apps = vec![AppM { name: "game".into(), procs: 1, cpu: 100.0, hot_thread: Some(HotThread { process: "game".into(), thread: "RenderThread".into(), cpu: 99.0 }), ..Default::default() }];
         let f = diagnose(&m, Pressure::default());
         assert_eq!(f.len(), 1);
-        assert!(f[0].title.starts_with("game.exe"), "{}", f[0].title);
+        assert!(f[0].title.starts_with("game "), "{}", f[0].title);
+    }
+
+    #[test]
+    fn many_half_busy_threads_are_not_a_single_core_problem() {
+        let mut m = base();
+        m.cpu_util = 9.0;
+        m.apps = vec![AppM { name: "game".into(), procs: 1, cpu: 100.0, max_proc_cpu: 100.0, hot_thread: Some(HotThread { cpu: 34.0, ..Default::default() }), ..Default::default() }];
+        assert!(diagnose(&m, Pressure::default()).is_empty());
+    }
+
+    #[test]
+    fn capped_app_is_not_blamed_on_full_ram() {
+        let mut m = base();
+        m.apps = vec![AppM { name: "build".into(), stall_mem: 80.0, ..Default::default() }];
+        let f = diagnose(&m, Pressure { mem: 80.0, ..Default::default() });
+        assert_eq!(f[0].title, "build is hitting its own memory limit");
+        assert_eq!(f[0].severity, Severity::Mild);
+    }
+
+    #[test]
+    fn throttling_is_reported_as_overheating() {
+        let mut m = base();
+        m.temps = vec![Temp { label: "CPU".into(), kind: TempKind::Cpu, celsius: 99.0, crit: Some(100.0) }];
+        m.throttle_events = 12;
+        let f = diagnose(&m, Pressure::default());
+        assert_eq!((f[0].resource, f[0].severity), (Resource::Thermal, Severity::Bad));
     }
 
     #[test]

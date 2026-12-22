@@ -68,6 +68,7 @@ struct App {
 impl App {
     fn new(interval: Duration) -> Self {
         let mut sampler = Sampler::new();
+        sampler.watch_disk_temps();
         let first = sampler.snapshot();
         // A short first window so the screen has real numbers almost immediately.
         std::thread::sleep(Duration::from_millis(400));
@@ -253,7 +254,7 @@ fn draw_gauges(f: &mut Frame, app: &App, area: Rect) {
     let used = m.mem_total.saturating_sub(m.mem_avail);
     let swap = m.swap_in_ps + m.swap_out_ps;
     let mem_sub = if swap >= 1.0 {
-        format!("{} / {} · swapping {}/s", bytes(used as f64), bytes(m.mem_total as f64), bytes(swap * 4096.0))
+        format!("{} / {} · swapping {}/s", bytes(used as f64), bytes(m.mem_total as f64), bytes(swap * m.page_size as f64))
     } else {
         format!("{} / {} used", bytes(used as f64), bytes(m.mem_total as f64))
     };

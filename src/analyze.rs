@@ -146,13 +146,12 @@ pub fn metrics(a: &Snapshot, b: &Snapshot, page_size: u64, clk_tck: u64) -> Metr
     let mut io_visible = false;
     for p in b.procs.values() {
         let prev = a.procs.get(&p.pid).filter(|q| q.starttime == p.starttime);
-        let cpu = prev.map_or(0.0, |q| d(q.ticks, p.ticks) as f64 / clk_tck as f64 / dt * 100.0);
-        let rate = |x: Option<u64>, y: Option<u64>| match (x, y) {
-            (Some(x), Some(y)) => Some(d(x, y) as f64 / dt),
-            _ => None,
-        };
-        let rd = prev.and_then(|q| rate(q.io_read, p.io_read));
-        let wr = prev.and_then(|q| rate(q.io_write, p.io_write));
+        // Without a previous reading the process started during this interval,
+        // so everything it has used so far belongs to it (compilers, scripts).
+        let cpu = d(prev.map_or(0, |q| q.ticks), p.ticks) as f64 / clk_tck as f64 / dt * 100.0;
+        let rate = |before: Option<u64>, after: Option<u64>| after.map(|v| d(before.unwrap_or(0), v) as f64 / dt);
+        let rd = rate(prev.and_then(|q| q.io_read), p.io_read);
+        let wr = rate(prev.and_then(|q| q.io_write), p.io_write);
         let e = apps.entry(p.app.as_str()).or_insert_with(|| AppM { name: p.app.clone(), ..Default::default() });
         e.procs += 1;
         e.cpu += cpu;

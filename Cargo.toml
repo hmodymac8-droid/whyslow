@@ -1,6 +1,11 @@
 [package]
 name = "whyslow"
-version = "0.1.0"
+version = "0.2.0"
+rust-version = "1.88"
+repository = "https://github.com/hmodymac8-droid/whyslow"
+keywords = ["linux", "performance", "psi", "tui", "monitoring"]
+categories = ["command-line-utilities"]
+exclude = ["assets", ".github"]
 edition = "2024"
 description = "Explains in plain words why your Linux machine is slow right now"
 license = "MIT"

@@ -386,7 +386,7 @@ pub fn app_key(cgroup: &str, comm: &str, exe: Option<&str>) -> String {
         || nested
         || unit.starts_with("session-")
         || unit.starts_with("user@")
-        || ["run-", "libpod-", "docker-", "crio-"].iter().any(|p| unit.starts_with(p)) // generated ids
+        || ["tmux-spawn-", "vte-spawn-", "run-", "libpod-", "docker-", "crio-"].iter().any(|p| unit.starts_with(p)) // generated ids
         || unit == "init.scope"
     {
         return comm.to_string();
@@ -731,6 +731,8 @@ mod tests {
     fn terminal_children_stand_alone() {
         let cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole-1.scope/tab(2).scope";
         assert_eq!(app_key(cg, "cargo", Some("/usr/bin/cargo")), "cargo");
+        let cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1077f558-dd1e.scope";
+        assert_eq!(app_key(cg, "rustc", Some("/usr/bin/rustc")), "rustc");
         let cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.brave.Browser-9.scope";
         assert_eq!(app_key(cg, "brave", Some("/app/brave/brave")), "brave");
         assert_eq!(kthread_family("kworker/u32:1-events"), "kworker");

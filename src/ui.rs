@@ -177,9 +177,27 @@ impl App {
 pub fn run(interval: Duration) -> io::Result<()> {
     let mut app = App::new(interval);
     let mut terminal = ratatui::init();
+    quit_with_terminal();
     let res = event_loop(&mut terminal, &mut app);
     ratatui::restore();
     res
+}
+
+/// If the terminal disappears and the hang-up signal doesn't reach us (it is
+/// ignored for the first process of a container), the event reader would spin
+/// on end-of-file forever and become the slowdown itself.
+fn quit_with_terminal() {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let mut fd = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
+            // SAFETY: one valid pollfd, and a zero timeout.
+            let n = unsafe { libc::poll(&mut fd, 1, 0) };
+            if n > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                std::process::exit(1);
+            }
+        }
+    });
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {

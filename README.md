@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.jpg" alt="whyslow logo" width="600"></p>
+<p align="center"><img src="assets/logo-penguin.jpg" alt="whyslow logo" width="600"></p>
 
 # whyslow
 
